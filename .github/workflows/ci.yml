@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: tests / jdk ${{ matrix.java }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21', '25']
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      # DifferentialTest executes the vendored upstream build under Node and
+      # compares traces. Without Node it would skip, so Node is installed and
+      # differential.required makes a skip a failure rather than a quiet pass.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - run: mvn -B -Ddifferential.required=true test
+
+  bench:
+    name: bench module compiles, arms stay identical
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: install library
+        run: mvn -B -q install -DskipTests
+
+      # ref is generated, not committed; the build runs rebase-ref.sh itself,
+      # so this also proves a fresh clone can build the bench module.
+      - name: build benchmarks
+        run: mvn -B -q -f bench/pom.xml package
+
+      # RefShapes must stay a verbatim copy of Shapes or the two benchmark arms
+      # measure different harnesses. That drift once manufactured a 16 B/op
+      # "improvement" that was entirely the harness.
+      - name: benchmark arms identical
+        run: >
+          java -cp bench/target/classes
+          io.github.hbtweb.aliensignals.bench.HarnessSymmetryTest
+          bench/src/main/java/io/github/hbtweb/aliensignals/bench
+
+  release-build:
+    name: release artifacts build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      # Catches a broken javadoc or source jar at push time rather than at
+      # publish time, when Central rejects the bundle and the version is burnt.
+      - name: build jar, sources and javadoc
+        run: mvn -B -q -Prelease package -DskipTests -Dgpg.skip=true
+
+      - name: all three artifacts present
+        run: |
+          set -e
+          for suffix in "" "-sources" "-javadoc"; do
+            f="target/alien-signals-3.2.1${suffix}.jar"
+            [ -s "$f" ] || { echo "missing or empty: $f" >&2; exit 1; }
+            echo "ok: $f ($(stat -c%s "$f") bytes)"
+          done
